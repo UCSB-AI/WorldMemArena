@@ -29,11 +29,11 @@ from eval_framework.datasets.schemas import (
 from eval_framework.memory_adapters.base import MemoryAdapter
 
 
-_BATCH_QA_PROMPT = """Now answer ALL of the following questions based on the conversation sessions I gave you above.
+_BATCH_QA_PROMPT = """Now answer ALL of the following questions based on the conversation sessions provided earlier.
 
 Rules:
 - Be concise: single short phrase or under 15 words per answer.
-- Only use information from the sessions provided earlier.
+- Only use information from the sessions provided earlier (including any notes or memory you persisted in this workspace).
 - If you truly cannot answer, say exactly: "Not mentioned in memory."
 
 Questions:
@@ -46,6 +46,33 @@ Respond in JSON — a list with one object per question, in order:
   ...
 ]
 """
+
+_DEFAULT_MAX_IMAGE_BYTES = 45 * 1024 * 1024
+
+
+def _collect_session_image_paths(turns: list[NormalizedTurn]) -> list[str]:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for turn in turns:
+        for att in turn.attachments:
+            raw = (att.file_path or "").strip()
+            if not raw or raw in seen:
+                continue
+            p = Path(raw).expanduser()
+            if p.is_file():
+                seen.add(raw)
+                paths.append(str(p.resolve()))
+    return paths
+
+
+def _replace_cli_flag(command: tuple[str, ...], flag: str, value: str) -> tuple[str, ...]:
+    out = list(command)
+    for i in range(len(out) - 1):
+        if out[i] == flag:
+            out[i + 1] = value
+            return tuple(out)
+    out.extend([flag, value])
+    return tuple(out)
 
 
 def _slug(value: str) -> str:
@@ -81,10 +108,14 @@ def _format_session(session_id: str, turns: list[NormalizedTurn]) -> str:
 
 
 class HarnessMemoryAdapter(MemoryAdapter):
-    """MemoryAdapter using a persistent interactive agent session.
+    """MemoryAdapter for terminal harness baselines (OpenClaw, Codex).
 
-    Feeds dialogue and asks questions sequentially in the same session,
-    relying on the agent's own context window / memory for recall.
+    Enforces a uniform ``session_mode`` across harnesses:
+      - ``per_session`` (default, matching §3.1): each ingested session and each
+        checkpoint QA batch starts a fresh agent chat session while preserving
+        the sample-isolated workspace/memory directory.
+      - ``persistent``: reuses a single continuous chat session across the sample
+        (supported only for harnesses that actually persist session history).
     """
 
     def __init__(self, *, baseline_name: str) -> None:
@@ -93,25 +124,54 @@ class HarnessMemoryAdapter(MemoryAdapter):
         target = build_harness_target(baseline_name)
         if target is None:
             raise RuntimeError(f"Missing harness config for {baseline_name!r}")
+        if target.kind == "codex_exec" and target.session_mode == "persistent":
+            raise ValueError(
+                f"{baseline_name}: session_mode='persistent' is not supported for "
+                "ephemeral codex_exec harnesses; use session_mode='per_session' so "
+                "OpenClaw and Codex are evaluated under matched session boundaries."
+            )
         self._baseline_name = baseline_name
         self._target = target
         self._current_turns: list[NormalizedTurn] = []
         self._current_session_id = ""
-        self._pending_sessions: list[tuple[str, str]] = []
+        self._pending_sessions: list[tuple[str, str, list[str]]] = []
         self._ingested_session_ids: list[str] = []
 
         self._openclaw_session: Any = None
         self._openclaw_runtime: Any = None
+        self._codex_workdir: Path | None = None
+        self._codex_workdir_owned = False
+        self._call_counter = 0
         self._session_initialized = False
 
     def _ensure_session(self) -> None:
-        """Lazily initialize the persistent OpenClaw session."""
+        """Lazily initialize per-sample isolated runtime and workspace."""
         if self._session_initialized:
             return
 
         if self._target.kind == "openclaw_general":
             self._init_openclaw_session()
+        elif self._target.kind == "codex_exec":
+            self._init_codex_workspace()
         self._session_initialized = True
+
+    def _init_codex_workspace(self) -> None:
+        import tempfile
+
+        storage_root = os.environ.get("EVAL_FRAMEWORK_BASELINE_STORAGE_DIR", "").strip()
+        if storage_root:
+            parent = (
+                Path(storage_root).expanduser().resolve()
+                / "harness_native"
+                / _slug(self._baseline_name)
+            )
+            parent.mkdir(parents=True, exist_ok=True)
+            self._codex_workdir = Path(
+                tempfile.mkdtemp(prefix="codex-sample-", dir=str(parent))
+            )
+        else:
+            self._codex_workdir = Path(tempfile.mkdtemp(prefix="codex-sample-"))
+        self._codex_workdir_owned = True
 
     def _init_openclaw_session(self) -> None:
         sys.path.insert(0, str(Path(self._target.runner).resolve().parent))
@@ -123,6 +183,7 @@ class HarnessMemoryAdapter(MemoryAdapter):
                 Path(storage_root).expanduser().resolve()
                 / "harness_native"
                 / _slug(self._baseline_name)
+                / f"sample-{uuid.uuid4().hex[:8]}"
             )
         else:
             workspace = None
@@ -154,21 +215,56 @@ class HarnessMemoryAdapter(MemoryAdapter):
                 else:
                     os.environ[key] = value
 
-    def _send_message(self, message: str) -> str:
-        """Send a message to the persistent session and return the response."""
+    def _effective_max_images(self) -> int:
+        if self._target.mm_mode != "image":
+            return 0
+        from eval_framework.config import resolve_base_model_max_images
+        return max(1, int(resolve_base_model_max_images()))
+
+    def _send_message(self, message: str, *, image_paths: list[str] | None = None) -> str:
+        """Send a message under the configured session_mode and modality."""
         self._ensure_session()
+        self._call_counter += 1
 
         if self._target.kind == "openclaw_general":
-            return self._send_openclaw_message(message)
+            return self._send_openclaw_message(message, image_paths=image_paths)
         elif self._target.kind == "codex_exec":
-            return self._send_codex_message(message)
+            return self._send_codex_message(message, image_paths=image_paths)
         raise RuntimeError(f"Unsupported harness kind: {self._target.kind}")
 
-    def _send_openclaw_message(self, message: str) -> str:
+    def _send_openclaw_message(self, message: str, *, image_paths: list[str] | None = None) -> str:
         session = self._openclaw_session
+        prompt = message
+        if self._target.mm_mode == "image" and image_paths:
+            from eval_framework.baselines._clients.harness_api import _limited_files
+            from run_openclaw_general import _prompt_with_attachments, _stage_files
+
+            selected = _limited_files(
+                image_paths,
+                max_images=self._effective_max_images(),
+                max_image_bytes=_DEFAULT_MAX_IMAGE_BYTES,
+            )
+            if selected:
+                staged = _stage_files(selected, session.workspace)
+                prompt = _prompt_with_attachments(message, staged, session.workspace)
+
+        if self._target.session_mode == "per_session":
+            call_session_id = f"{session.session_id}-s{self._call_counter}"
+            command = _replace_cli_flag(session.command, "--session-id", call_session_id)
+            session_path = (
+                session.state_dir
+                / "agents"
+                / session.agent_id
+                / "sessions"
+                / f"{call_session_id}.jsonl"
+            )
+        else:
+            command = session.command
+            session_path = session.session_path
+
         started_at = time.time()
         completed = subprocess.run(
-            [*session.command, "--message", message],
+            [*command, "--message", prompt],
             cwd=str(session.workspace),
             env=session.env,
             capture_output=True,
@@ -183,28 +279,40 @@ class HarnessMemoryAdapter(MemoryAdapter):
             )
 
         from run_openclaw_general import _read_final_output
-        final_output, _ = _read_final_output(session.session_path, created_after=started_at)
+        final_output, _ = _read_final_output(session_path, created_after=started_at)
         if final_output:
             return final_output
         return completed.stdout.strip()
 
-    def _send_codex_message(self, message: str) -> str:
-        import tempfile
+    def _send_codex_message(self, message: str, *, image_paths: list[str] | None = None) -> str:
         from eval_framework.baselines._clients.harness_api import _call_codex_exec_prompt
+
+        target = (
+            replace(self._target, workdir=self._codex_workdir, ephemeral=True)
+            if self._codex_workdir is not None
+            else replace(self._target, ephemeral=True)
+        )
+        use_images = self._target.mm_mode == "image" and bool(image_paths)
         raw, _ = _call_codex_exec_prompt(
-            self._target,
+            target,
             prompt=message,
-            image_paths=None,
-            max_images=0,
-            max_image_bytes=0,
+            image_paths=image_paths if use_images else None,
+            max_images=self._effective_max_images() if use_images else 0,
+            max_image_bytes=_DEFAULT_MAX_IMAGE_BYTES if use_images else 0,
         )
         return raw
 
     def reset(self) -> None:
         if self._openclaw_runtime is not None:
             self._openclaw_runtime.cleanup()
+        if self._codex_workdir is not None and self._codex_workdir_owned:
+            if not self._target.keep_isolation:
+                shutil.rmtree(self._codex_workdir, ignore_errors=True)
         self._openclaw_session = None
         self._openclaw_runtime = None
+        self._codex_workdir = None
+        self._codex_workdir_owned = False
+        self._call_counter = 0
         self._session_initialized = False
         self._current_turns = []
         self._current_session_id = ""
@@ -221,7 +329,8 @@ class HarnessMemoryAdapter(MemoryAdapter):
         if not self._current_turns:
             return
         dialogue = _format_session(session_id, self._current_turns)
-        self._pending_sessions.append((session_id, dialogue))
+        image_paths = _collect_session_image_paths(self._current_turns)
+        self._pending_sessions.append((session_id, dialogue, image_paths))
         self._current_turns = []
         self._current_session_id = ""
 
@@ -232,15 +341,16 @@ class HarnessMemoryAdapter(MemoryAdapter):
         if not self._pending_sessions:
             return
 
-        for session_id, dialogue in self._pending_sessions:
+        for session_id, dialogue, image_paths in self._pending_sessions:
             msg = (
                 f"Here is a new conversation session (Session {session_id}). "
-                f"Remember all the details — you will be asked questions about it later.\n\n"
+                f"Remember all the details — you will be asked questions about it later "
+                f"(persist anything important in your workspace/memory if your session resets).\n\n"
                 f"--- SESSION {session_id} ---\n"
                 f"{dialogue}\n"
                 f"--- END SESSION ---"
             )
-            self._send_message(msg)
+            self._send_message(msg, image_paths=image_paths)
             self._ingested_session_ids.append(session_id)
             print(f"    [{session_id}] fed to agent", flush=True)
 
@@ -273,6 +383,8 @@ class HarnessMemoryAdapter(MemoryAdapter):
             "baseline": self._baseline_name,
             "mode": "harness_native_memory",
             "harness_native_memory": True,
+            "session_mode": self._target.session_mode,
+            "mm_mode": self._target.mm_mode,
             "harness_ingested_sessions": list(self._ingested_session_ids),
         }
         return RetrievalRecord(query=query, top_k=top_k, items=[], raw_trace=trace)
@@ -284,6 +396,8 @@ class HarnessMemoryAdapter(MemoryAdapter):
             "baseline": self._baseline_name,
             "storage": "terminal_harness_owned",
             "retrieval": "terminal_harness_owned",
+            "session_mode": self._target.session_mode,
+            "mm_mode": self._target.mm_mode,
             "framework_snapshots": False,
             "framework_retrieval_items": False,
         }

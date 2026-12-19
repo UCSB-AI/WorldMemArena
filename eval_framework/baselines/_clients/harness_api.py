@@ -35,6 +35,7 @@ class HarnessTarget:
     model_context_window: int | None
     model_auto_compact_token_limit: int | None
     model_api: str
+    session_mode: str = "per_session"
 
 
 def _normalize_mm_mode(raw: Any) -> str:
@@ -42,6 +43,17 @@ def _normalize_mm_mode(raw: Any) -> str:
     if mode in {"image", "mm", "multimodal"}:
         return "image"
     return "text"
+
+
+def _normalize_session_mode(raw: Any) -> str:
+    mode = str(raw or "per_session").strip().lower()
+    if mode in {"per_session", "per-session", "cross_session", "ephemeral"}:
+        return "per_session"
+    if mode in {"persistent", "single_session", "single-session"}:
+        return "persistent"
+    raise ValueError(
+        f"Unsupported harness session_mode {raw!r}; expected 'per_session' or 'persistent'"
+    )
 
 
 def build_harness_target(baseline_name: str) -> HarnessTarget | None:
@@ -95,6 +107,7 @@ def build_harness_target(baseline_name: str) -> HarnessTarget | None:
             else None
         ),
         model_api=str(cfg.get("model_api") or "").strip(),
+        session_mode=_normalize_session_mode(cfg.get("session_mode")),
     )
 
 
