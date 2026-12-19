@@ -1,4 +1,6 @@
 # Terminal harness baselines. Each top-level key becomes Harness-<key>.
+# session_mode: "per_session" (default, matches §3.1 session isolation while
+#   preserving the per-sample isolated workspace/memory store) or "persistent".
 
 openclaw_gpt:
   name: "OpenClaw"
@@ -10,6 +12,7 @@ openclaw_gpt:
   model: "gpt-5.4-nano"
   model_api: "openai-completions"
   timeout: 900
+  session_mode: "per_session"
   mm_mode: "text"
   keep_isolation: false
   show_paths: false
@@ -24,6 +27,7 @@ openclaw_deepseek:
   model: "deepseek-v4-flash"
   model_api: "openai-completions"
   timeout: 900
+  session_mode: "per_session"
   mm_mode: "text"
   keep_isolation: false
   show_paths: false
@@ -39,6 +43,7 @@ codex:
   api_key: "YOUR_OPENAI_API_KEY"
   base_url: "https://api.openai.com/v1"
   timeout: 900
+  session_mode: "per_session"
   mm_mode: "image"
   sandbox: "workspace-write"
   approval_policy: "never"
